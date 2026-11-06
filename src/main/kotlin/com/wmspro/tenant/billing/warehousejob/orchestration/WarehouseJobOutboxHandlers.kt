@@ -18,9 +18,9 @@ import org.springframework.stereotype.Component
 import org.springframework.stereotype.Service
 import java.math.BigDecimal
 import java.math.RoundingMode
+import com.wmspro.tenant.billing.invoice.BillingInvoiceDate
 import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneOffset
 import java.security.MessageDigest
 
 @Service
@@ -249,8 +249,11 @@ class WarehouseSalesInvoiceOutboxHandler(
             )
         }
         return CreateFreighAiInvoiceRequest(
-            invoiceDate = requireNotNull(local.generatedAt) { "Frozen V1 invoice has no generatedAt" }
-                .atZone(ZoneOffset.UTC).toLocalDate(),
+            // The last day of the month billed, not the day of the run (BillingInvoiceDate).
+            invoiceDate = BillingInvoiceDate.forMonth(
+                local.billingMonth,
+                requireNotNull(local.generatedAt) { "Frozen V1 invoice has no generatedAt" }
+            ),
             partyId = wj.customerSnapshot.customerId,
             purpose = FreighAiInvoiceContracts.WAREHOUSING,
             jobLinkContractVersion = FreighAiInvoiceContracts.GENERIC_JOB_V1,

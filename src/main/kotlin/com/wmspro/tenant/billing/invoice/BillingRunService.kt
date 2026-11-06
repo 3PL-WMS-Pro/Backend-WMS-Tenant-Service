@@ -46,6 +46,7 @@ import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import java.math.BigDecimal
 import java.math.RoundingMode
+import com.wmspro.common.utils.DocumentTime
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
@@ -489,7 +490,8 @@ class BillingRunService(
             }) + (fullContext.warehouseName?.let { " — $it" } ?: "")
 
             val request = CreateFreighAiInvoiceRequest(
-                invoiceDate = LocalDate.now(),
+                // The last day of the month billed, not the day of the run (BillingInvoiceDate).
+                invoiceDate = BillingInvoiceDate.forMonth(billingMonth, DocumentTime.now().toLocalDate()),
                 partyId = freighaiCustomerId,
                 currencyId = aedCurrencyId,
                 referenceNo = referenceNo,
