@@ -34,7 +34,7 @@ class SupplierExpenseSyncService(
     /**
      * The invoice an expense belongs to. A customer invoiced per warehouse has one invoice per
      * warehouse for the same project and month; the expense goes on the one for the warehouse of
-     * the GRN or GIN it is attached to.
+     * the GRN or GIN it is attached to, or, for a monthly cost, the warehouse it names.
      */
     private fun invoiceFor(expense: SupplierExpense): WmsBillingInvoice? {
         val candidates = invoices.findAllByCustomerIdAndBillingMonth(expense.customerId, expense.billingMonth)
@@ -42,11 +42,13 @@ class SupplierExpenseSyncService(
         if (candidates.size <= 1 || candidates.all { it.warehouseId == null }) {
             return candidates.firstOrNull { it.warehouseId == null } ?: candidates.singleOrNull()
         }
-        val warehouseId = when (expense.attachedTo.type) {
-            AdjustmentAttachedType.GRN -> warehouseAttribution.receivingRecordWarehouses(listOf(expense.attachedTo.id))[expense.attachedTo.id]
+        val attachedTo = expense.attachedTo
+        val warehouseId = expense.warehouseId ?: when (attachedTo?.type) {
+            AdjustmentAttachedType.GRN -> warehouseAttribution.receivingRecordWarehouses(listOf(attachedTo.id))[attachedTo.id]
             AdjustmentAttachedType.GIN -> warehouseAttribution.fulfillmentWarehouses(
-                listOf(expense.attachedTo.id), warehouseAttribution.warehouseNames().keys
-            )[expense.attachedTo.id]
+                listOf(attachedTo.id), warehouseAttribution.warehouseNames().keys
+            )[attachedTo.id]
+            null -> null
         }
         return candidates.firstOrNull { it.warehouseId == warehouseId }
     }
@@ -75,7 +77,7 @@ class SupplierExpenseSyncService(
         val payload = mapOf(
             "sourceTenantId" to requireNotNull(TenantContext.getCurrentTenant()),
             "currencyCode" to expense.currencyCode,
-            "reason" to "Supplier expense ${expense.expenseId} from ${expense.attachedTo.type} ${expense.attachedTo.number}, incurred ${expense.incurredOn}",
+            "reason" to "Supplier expense ${expense.expenseId} ${source(expense)}, incurred ${expense.incurredOn}",
             "costLine" to mapOf(
                 "costLineId" to expense.costLineId, "description" to expense.description,
                 "costCode" to "SUPPLIER_EXPENSE", "treatment" to "PARTNER_INVOICE",
@@ -106,6 +108,9 @@ class SupplierExpenseSyncService(
         }
         return expenses.get(id)
     }
+
+    private fun source(expense: SupplierExpense): String = expense.attachedTo?.let { "from ${it.type} ${it.number}" }
+        ?: "for ${expense.warehouseId?.let { warehouseAttribution.warehouseNames()[it] ?: it } ?: "the month"} (monthly cost)"
 
     private fun error(expense: SupplierExpense, message: String): SupplierExpense {
         mongo.updateFirst(Query.query(Criteria.where("expenseId").`is`(expense.expenseId).and("state").ne(SupplierExpenseState.SYNCED)),

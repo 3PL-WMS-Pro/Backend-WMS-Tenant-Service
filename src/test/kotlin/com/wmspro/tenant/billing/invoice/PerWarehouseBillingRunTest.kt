@@ -65,7 +65,32 @@ class PerWarehouseBillingRunTest {
         assertEquals(firstTime.single { it.warehouseId == "WH2" }.billingInvoiceId, ajman.billingInvoiceId)
     }
 
-    private fun generateDenaster(discarded: DiscardedBillingInvoices): Pair<List<WmsBillingInvoice>, List<WmsBillingInvoice>> {
+    /**
+     * Denaster also keeps goods at an outside warehouse, Julnar, which has no stock of its in the
+     * WMS. Its monthly storage bill, entered without a GRN or GIN, still gets its own Julnar
+     * Warehouse Job, so the vendor bill can be allocated to it.
+     */
+    @Test
+    fun `a monthly cost at an outside warehouse gets that warehouse's own job`() {
+        val julnar = SupplierExpense("expense-julnar", 6995, null, null, java.time.LocalDate.of(2026, 10, 31), "2026-10",
+            "Storage – Julnar", BigDecimal("7846.00"), chargeTypeId = "CHG-S", createdBy = "cibin", warehouseId = "WH6")
+        val costs = mutableMapOf<String?, List<BillingRunCostSnapshot>>()
+
+        val (_, generated) = generateDenaster(mock(DiscardedBillingInvoices::class.java), listOf(julnar), costs)
+
+        assertEquals(listOf("WH1", "WH2", "WH6"), generated.map { it.warehouseId })
+        val outside = generated.single { it.warehouseId == "WH6" }
+        assertTrue(outside.storageLines.isEmpty() && outside.movementLines.isEmpty())
+        assertEquals("WMS-6995-default-2026-10-WH6", outside.freighaiReferenceNo)
+        assertEquals("supplier-expense-julnar", costs.getValue("WH6").single().costLineId)
+        assertTrue(costs.getValue("WH1").none { it.sourceType == SnapshotSourceType.SUPPLIER_EXPENSE })
+    }
+
+    private fun generateDenaster(
+        discarded: DiscardedBillingInvoices,
+        monthExpenses: List<SupplierExpense> = emptyList(),
+        costs: MutableMap<String?, List<BillingRunCostSnapshot>> = mutableMapOf()
+    ): Pair<List<WmsBillingInvoice>, List<WmsBillingInvoice>> {
         val month = YearMonth.of(2026, 10)
         val invoices = mock(WmsBillingInvoiceRepository::class.java)
         val profiles = mock(CustomerBillingProfileRepository::class.java)
@@ -78,7 +103,11 @@ class PerWarehouseBillingRunTest {
         val generated = mutableListOf<WmsBillingInvoice>()
         val generator = mock(WarehouseJobGenerationService::class.java) { call ->
             if (call.method.name == "generateNewTuple") {
-                (call.arguments[0] as WmsBillingInvoice).also { generated += it }
+                (call.arguments[0] as WmsBillingInvoice).also {
+                    generated += it
+                    @Suppress("UNCHECKED_CAST")
+                    costs[it.warehouseId] = call.arguments[1] as List<BillingRunCostSnapshot>
+                }
             } else RETURNS_DEFAULTS.answer(call)
         }
         val expenses = mock(SupplierExpenseService::class.java)
@@ -99,7 +128,8 @@ class PerWarehouseBillingRunTest {
             freighaiOutboundMovementChargeTypeId = "CHG-S"
         )))
         `when`(charges.listChargeTypes("token", false)).thenReturn(listOf(FreighAiChargeType("CHG-S", "Storage", BigDecimal("5"))))
-        `when`(attribution.warehouseNames()).thenReturn(mapOf("WH1" to "Infinity DIP Warehouse", "WH2" to "Infinity Ajman Warehouse"))
+        `when`(attribution.warehouseNames()).thenReturn(mapOf("WH1" to "Infinity DIP Warehouse", "WH2" to "Infinity Ajman Warehouse",
+            "WH6" to "JULNAR LOGISTICS SERVICES LLC"))
         `when`(occupancy.aggregate(6995, month, CountingRules.PALLET_WISE, true)).thenReturn(mapOf(
             "WH1" to OccupancyResult(mapOf(null to BigDecimal("390.0000")), emptyList()),   // 1.50 × 390 = 585
             "WH2" to OccupancyResult(mapOf(null to BigDecimal("1190.0000")), emptyList())   // 1.40 × 1190 = 1666
@@ -107,7 +137,7 @@ class PerWarehouseBillingRunTest {
         `when`(movement.aggregateInbound(6995, month, true)).thenReturn(emptyMap())
         `when`(movement.aggregateOutbound(6995, month, true)).thenReturn(emptyMap())
         `when`(services.aggregate(6995, month, true)).thenReturn(emptyMap())
-        `when`(expenses.forMonth(6995, month.toString())).thenReturn(emptyList())
+        `when`(expenses.forMonth(6995, month.toString())).thenReturn(monthExpenses)
         `when`(names.resolve(setOf(6995L), "token")).thenReturn(mapOf(6995L to "DENASTER GENERAL TRADING LLC"))
         `when`(mappings.findById(6995)).thenReturn(Optional.of(AccountIdMapping(6995, "cust_316cdbbfa408", "EDBTXW", "leadtorev_match")))
 

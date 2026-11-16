@@ -9,7 +9,13 @@ import java.time.LocalDate
 
 enum class SupplierExpenseState { OPEN, FROZEN, SYNCED }
 
-/** A total net supplier cost, never a per-CBM adjustment or customer selling line. */
+/**
+ * A total net supplier cost, never a per-CBM adjustment or customer selling line.
+ *
+ * Most are entered on the GRN or GIN that caused them (forklift or labour hire). A monthly cost,
+ * such as an outside warehouse's storage bill, has no GRN or GIN: it names the customer and the
+ * warehouse instead, and its date alone picks the month it is billed in.
+ */
 @Document(collection = "supplier_expenses")
 @org.springframework.data.mongodb.core.index.CompoundIndexes(
     org.springframework.data.mongodb.core.index.CompoundIndex(name = "expense_record", def = "{'attachedTo.id':1,'createdAt':1}"),
@@ -19,7 +25,7 @@ enum class SupplierExpenseState { OPEN, FROZEN, SYNCED }
 data class SupplierExpense(
     @Id val expenseId: String,
     val customerId: Long,
-    val attachedTo: AdjustmentAttachedRef,
+    val attachedTo: AdjustmentAttachedRef?,
     val projectCode: String?,
     val incurredOn: LocalDate,
     val billingMonth: String,
@@ -38,7 +44,9 @@ data class SupplierExpense(
     val createdBy: String,
     val createdAt: Instant = Instant.now(),
     val updatedBy: String = createdBy,
-    val updatedAt: Instant = createdAt
+    val updatedAt: Instant = createdAt,
+    /** Set only on a monthly cost; a GRN/GIN expense follows the warehouse of its record. */
+    val warehouseId: String? = null
 ) {
     @get:org.springframework.data.annotation.Transient
     val costLineId: String get() = "supplier-$expenseId"
@@ -60,7 +68,8 @@ data class SupplierExpense(
 data class SaveSupplierExpenseRequest(
     val expenseId: String,
     val customerId: Long,
-    val attachedTo: AdjustmentAttachedRef,
+    /** The GRN or GIN, or null for a monthly cost, which then needs [warehouseId]. */
+    val attachedTo: AdjustmentAttachedRef?,
     val incurredOn: LocalDate,
     val description: String,
     val netAmount: BigDecimal,
@@ -68,5 +77,16 @@ data class SaveSupplierExpenseRequest(
     val currencyCode: String = "AED",
     val supplierName: String? = null,
     val notes: String? = null,
-    val expectedRevision: Long = 0
+    val expectedRevision: Long = 0,
+    /** Monthly cost only: the warehouse it belongs to. */
+    val warehouseId: String? = null,
+    /** Monthly cost only: one of the customer's billing projects; null bills the default. */
+    val projectCode: String? = null
+)
+
+/** A row of the monthly supplier costs list. */
+data class SupplierExpenseRow(
+    val expense: SupplierExpense,
+    val customerName: String?,
+    val warehouseName: String?
 )

@@ -819,7 +819,7 @@ class BillingRunService(
 
     /**
      * Supplier expenses follow the warehouse of the GRN or GIN they are attached to when the
-     * customer is invoiced per warehouse.
+     * customer is invoiced per warehouse; a monthly cost follows the warehouse it names.
      */
     private fun expensesByWarehouse(
         expenses: List<com.wmspro.tenant.billing.adjustment.SupplierExpense>,
@@ -828,13 +828,18 @@ class BillingRunService(
     ): Map<String?, List<com.wmspro.tenant.billing.adjustment.SupplierExpense>> {
         if (!split) return mapOf(null to expenses)
         if (expenses.isEmpty()) return emptyMap()
-        val isReceipt = { e: com.wmspro.tenant.billing.adjustment.SupplierExpense ->
-            e.attachedTo.type == com.wmspro.tenant.billing.adjustment.AdjustmentAttachedType.GRN
+        val linkedTo = { type: com.wmspro.tenant.billing.adjustment.AdjustmentAttachedType ->
+            expenses.mapNotNull { e -> e.attachedTo?.takeIf { e.warehouseId == null && it.type == type }?.id }
         }
-        val receiptWarehouses = warehouseAttribution.receivingRecordWarehouses(expenses.filter(isReceipt).map { it.attachedTo.id })
-        val shipmentWarehouses = warehouseAttribution.fulfillmentWarehouses(expenses.filterNot(isReceipt).map { it.attachedTo.id }, warehouseIds)
+        val receiptWarehouses = warehouseAttribution.receivingRecordWarehouses(linkedTo(com.wmspro.tenant.billing.adjustment.AdjustmentAttachedType.GRN))
+        val shipmentWarehouses = warehouseAttribution.fulfillmentWarehouses(linkedTo(com.wmspro.tenant.billing.adjustment.AdjustmentAttachedType.GIN), warehouseIds)
         return expenses.groupBy { e ->
-            if (isReceipt(e)) receiptWarehouses[e.attachedTo.id] else shipmentWarehouses[e.attachedTo.id]
+            val link = e.attachedTo
+            e.warehouseId ?: when (link?.type) {
+                com.wmspro.tenant.billing.adjustment.AdjustmentAttachedType.GRN -> receiptWarehouses[link.id]
+                com.wmspro.tenant.billing.adjustment.AdjustmentAttachedType.GIN -> shipmentWarehouses[link.id]
+                null -> null
+            }
         }
     }
 

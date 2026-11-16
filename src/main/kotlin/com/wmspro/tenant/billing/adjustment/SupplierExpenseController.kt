@@ -1,6 +1,8 @@
 package com.wmspro.tenant.billing.adjustment
 
 import com.wmspro.common.dto.ApiResponse
+import com.wmspro.tenant.billing.invoice.CustomerNameResolver
+import com.wmspro.tenant.billing.invoice.aggregator.WarehouseAttribution
 import com.wmspro.tenant.billing.warehousejob.api.WarehouseJobStaffAuthorization
 import jakarta.servlet.http.HttpServletRequest
 import org.springframework.http.HttpStatus
@@ -12,12 +14,30 @@ import org.springframework.web.bind.annotation.*
 class SupplierExpenseController(
     private val service: SupplierExpenseService,
     private val sync: SupplierExpenseSyncService,
-    private val authorization: WarehouseJobStaffAuthorization
+    private val authorization: WarehouseJobStaffAuthorization,
+    private val customerNames: CustomerNameResolver,
+    private val warehouses: WarehouseAttribution
 ) {
     @GetMapping
     fun list(@RequestParam attachedToId: String, request: HttpServletRequest): ResponseEntity<ApiResponse<List<SupplierExpense>>> {
         authorization.require(request, "canViewWarehouseJobs")
         return ResponseEntity.ok(ApiResponse.success(service.list(attachedToId)))
+    }
+
+    /** Billing → Supplier Costs: every supplier expense billed in one month, with names to show. */
+    @GetMapping("/by-month")
+    fun listMonth(
+        @RequestParam billingMonth: String,
+        @RequestParam(required = false) customerId: Long?,
+        request: HttpServletRequest
+    ): ResponseEntity<ApiResponse<List<SupplierExpenseRow>>> {
+        authorization.require(request, "canViewWarehouseJobs")
+        val expenses = service.listMonth(billingMonth, customerId)
+        val names = customerNames.resolve(expenses.map { it.customerId }.toSet(), request.getHeader("Authorization").orEmpty())
+        val warehouseNames = if (expenses.any { it.warehouseId != null }) warehouses.warehouseNames() else emptyMap()
+        return ResponseEntity.ok(ApiResponse.success(expenses.map {
+            SupplierExpenseRow(it, names[it.customerId], it.warehouseId?.let { id -> warehouseNames[id] ?: id })
+        }))
     }
 
     @PostMapping
