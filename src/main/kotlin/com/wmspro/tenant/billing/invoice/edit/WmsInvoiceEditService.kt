@@ -1,11 +1,14 @@
 package com.wmspro.tenant.billing.invoice.edit
 
 import com.wmspro.common.external.freighai.client.FreighAiInvoiceClient
+import com.wmspro.common.external.freighai.client.FreighAiWarehouseJobClient
+import com.wmspro.common.external.freighai.client.WarehouseJobMutationResult
 import com.wmspro.common.external.freighai.client.InvoiceUpdateResult
 import com.wmspro.common.external.freighai.client.InvoiceAllocationLookupResult
 import com.wmspro.common.external.freighai.client.InvoiceAllocationMutationResult
 import com.wmspro.common.external.freighai.client.RevertResult
 import com.wmspro.common.external.freighai.client.SendResult
+import com.wmspro.common.external.freighai.dto.AlignFreighAiWarehouseSellingPlanRequest
 import com.wmspro.common.external.freighai.dto.FreighAiInvoiceLineItem
 import com.wmspro.common.external.freighai.dto.FreighAiInvoiceLineItemResponse
 import com.wmspro.common.external.freighai.dto.FreighAiInvoiceResponse
@@ -13,6 +16,7 @@ import com.wmspro.common.external.freighai.dto.UpdateFreighAiInvoiceRequest
 import com.wmspro.common.external.freighai.dto.FreighAiJobAllocationItem
 import com.wmspro.common.external.freighai.dto.FreighAiJobAllocationResponse
 import com.wmspro.common.external.freighai.dto.ReplaceFreighAiJobAllocationsRequest
+import com.wmspro.common.external.freighai.dto.WarehouseJobSellingLine
 import com.wmspro.common.billing.WarehouseJobGenerationContracts
 import com.wmspro.tenant.billing.invoice.BillingInvoiceStatus
 import com.wmspro.tenant.billing.invoice.EditedFieldChange
@@ -72,7 +76,8 @@ import java.time.Instant
 @Service
 class WmsInvoiceEditService(
     private val invoiceRepository: WmsBillingInvoiceRepository,
-    private val freighAiInvoiceClient: FreighAiInvoiceClient
+    private val freighAiInvoiceClient: FreighAiInvoiceClient,
+    private val warehouseJobClient: FreighAiWarehouseJobClient
 ) {
     private val logger = LoggerFactory.getLogger(javaClass)
 
@@ -318,6 +323,12 @@ class WmsInvoiceEditService(
             freighAiInvoiceClient.getInvoice(freighaiInvoiceId, authToken) ?: updated
         } else {
             updated
+        }
+
+        if (invoice.generationContractVersion == WarehouseJobGenerationContracts.V1) {
+            alignWarehouseSellingPlan(invoice, authoritative, reason, authToken)?.let { problem ->
+                warning = listOfNotNull(warning, problem).joinToString(" ")
+            }
         }
 
         val zeroedLines = submittedLines.filter { amountOf(it).signum() == 0 }
@@ -765,6 +776,59 @@ class WmsInvoiceEditService(
                 )
             }
         }
+    }
+
+    /**
+     * Makes the Warehouse Job plan what the edited invoice bills. Without it the job keeps the plan the WMS first
+     * calculated, and the Provisional Report shows a profit nobody will earn: NAFIS SIKDER's October storage was
+     * planned at a mistaken rate as 91,939.60 and billed, after an edit, as 2,880 (Infinity, Kiko #30, Nov 2026).
+     * The invoice is already saved by now, so a failure here only leaves the plan behind: it is reported, not thrown.
+     */
+    private fun alignWarehouseSellingPlan(
+        local: WmsBillingInvoice,
+        remote: FreighAiInvoiceResponse,
+        reason: String,
+        authToken: String
+    ): String? {
+        val jobId = local.warehouseJobId ?: return null
+        if (remote.lineItems.isEmpty() || remote.lineItems.any { it.lineId == null }) {
+            return "The invoice was saved, but its Warehouse Job's planned figures were not updated: FreighAi returned " +
+                "the invoice without its line IDs."
+        }
+        val lines = remote.lineItems.map { line ->
+            val vat = line.vatAmount ?: BigDecimal.ZERO
+            WarehouseJobSellingLine(
+                lineId = line.lineId!!,
+                description = line.description,
+                serviceCode = line.chargeTypeId,
+                quantity = line.quantity,
+                unit = line.unit,
+                unitPrice = line.unitPrice,
+                netAmount = line.amount,
+                taxPercent = line.vatPercent ?: BigDecimal.ZERO,
+                taxAmount = vat,
+                grossAmount = line.amount.add(vat),
+                sourceReferences = listOf(remote.invoiceId)
+            )
+        }
+        val result = try {
+            warehouseJobClient.alignSellingPlan(
+                jobId,
+                AlignFreighAiWarehouseSellingPlanRequest(remote.invoiceId, reason, lines),
+                "wms-edit-plan:${remote.invoiceId}:${remote.documentRevision}",
+                authToken
+            )
+        } catch (e: Exception) {
+            WarehouseJobMutationResult.Indeterminate(e.message ?: e.javaClass.simpleName)
+        }
+        val problem = when (result) {
+            is WarehouseJobMutationResult.Success -> return null
+            is WarehouseJobMutationResult.Rejected -> result.errorMessage
+            is WarehouseJobMutationResult.Indeterminate -> result.errorMessage
+        }
+        logger.warn("Invoice {} edited, but Warehouse Job {} plan was not aligned: {}", local.billingInvoiceId, jobId, problem)
+        return "The invoice was saved, but its Warehouse Job's planned figures were not updated ($problem), so the " +
+            "Provisional Report may still show the old planned profit."
     }
 
     private fun allocationsMatch(

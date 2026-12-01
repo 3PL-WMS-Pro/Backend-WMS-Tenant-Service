@@ -1,6 +1,10 @@
 package com.wmspro.tenant.billing.invoice.edit
 
 import com.wmspro.common.external.freighai.client.FreighAiInvoiceClient
+import com.wmspro.common.external.freighai.client.FreighAiWarehouseJobClient
+import com.wmspro.common.external.freighai.client.WarehouseJobMutationResult
+import com.wmspro.common.external.freighai.dto.AlignFreighAiWarehouseSellingPlanRequest
+import com.wmspro.common.external.freighai.dto.FreighAiWarehouseJobResponse
 import com.wmspro.common.external.freighai.client.InvoiceUpdateResult
 import com.wmspro.common.external.freighai.client.InvoiceAllocationMutationResult
 import com.wmspro.common.external.freighai.client.RevertResult
@@ -36,6 +40,7 @@ class WmsInvoiceEditServiceTest {
 
     private lateinit var repository: WmsBillingInvoiceRepository
     private lateinit var client: FreighAiInvoiceClient
+    private lateinit var jobClient: FreighAiWarehouseJobClient
     private lateinit var service: WmsInvoiceEditService
 
     private val invoiceId = "wmsinv_test001"
@@ -47,7 +52,11 @@ class WmsInvoiceEditServiceTest {
     fun setUp() {
         repository = Mockito.mock(WmsBillingInvoiceRepository::class.java)
         client = Mockito.mock(FreighAiInvoiceClient::class.java)
-        service = WmsInvoiceEditService(repository, client)
+        jobClient = Mockito.mock(FreighAiWarehouseJobClient::class.java)
+        // A Warehouse Job accepts the edited plan unless a test says otherwise.
+        Mockito.`when`(jobClient.alignSellingPlan(anyObj(), anyObj(), anyObj(), anyObj()))
+            .thenReturn(WarehouseJobMutationResult.Success(FreighAiWarehouseJobResponse("WJ-1", "WJ-1")))
+        service = WmsInvoiceEditService(repository, client, jobClient)
     }
 
     // ── fixtures ────────────────────────────────────────────────────────
@@ -425,8 +434,13 @@ class WmsInvoiceEditServiceTest {
                 )
             }
         Mockito.`when`(repository.save(anyObj<WmsBillingInvoice>())).thenAnswer { it.arguments[0] }
+        var planRequest: AlignFreighAiWarehouseSellingPlanRequest? = null
+        Mockito.`when`(jobClient.alignSellingPlan(eqv("WJ-1"), anyObj(), anyObj(), eqv(token))).thenAnswer {
+            planRequest = it.arguments[1] as AlignFreighAiWarehouseSellingPlanRequest
+            WarehouseJobMutationResult.Success(FreighAiWarehouseJobResponse("WJ-1", "WJ-1"))
+        }
 
-        service.applyEdit(
+        val result = service.applyEdit(
             invoiceId,
             EditInvoiceLinesRequest(
                 listOf(editLine(1, qty = "12").copy(
@@ -440,12 +454,58 @@ class WmsInvoiceEditServiceTest {
             token
         )
 
+        // The job now plans what the invoice bills, so its planned profit follows the edit.
+        assertThat(planRequest!!.salesInvoiceId).isEqualTo(freighaiId)
+        assertThat(planRequest!!.reason).isEqualTo("corrected quantity")
+        val planned = planRequest!!.sellingLines.single()
+        assertThat(planned.lineId).isEqualTo(sellingLineId)
+        assertThat(planned.netAmount).isEqualByComparingTo("120")
+        assertThat(planned.grossAmount).isEqualByComparingTo(planned.netAmount.add(planned.taxAmount))
+        assertThat(result.warning).isNull()
         assertThat(updateRequest!!.expectedDocumentRevision).isEqualTo(7)
         val allocation = allocationRequest!!.allocations.single()
         assertThat(allocation.jobId).isEqualTo("WJ-1")
         assertThat(allocation.invoiceLineId).isEqualTo(sellingLineId)
         assertThat(allocation.jobLineId).isEqualTo(sellingLineId)
         assertThat(allocation.netAmount).isEqualByComparingTo("120")
+    }
+
+    /** The invoice is the customer's document: a job that cannot take the new plan must not undo or block it. */
+    @Test
+    fun `Warehouse edit is kept with a warning when the job's plan cannot be aligned`() {
+        val sellingLineId = "0123456789abcdef0123456789abcdef"
+        val local = wmsInvoice().copy(
+            generationContractVersion = "WAREHOUSE_JOB_V1", warehouseJobId = "WJ-1", warehouseJobCurrencyCode = "AED"
+        )
+        val warehouseLine = freighaiLine(1).copy(lineId = sellingLineId, warehouseAccountingCategory = "WAREHOUSE_STORAGE")
+        val before = freighaiInvoice(lines = listOf(warehouseLine))
+            .copy(documentRevision = 7, allocationRevision = 1, currency = FreighAiCurrencyEmbed("AED"))
+        val after = freighaiInvoice(lines = listOf(warehouseLine.copy(quantity = BigDecimal("12"), amount = BigDecimal("120"))))
+            .copy(documentRevision = 8, allocationRevision = 0, currency = FreighAiCurrencyEmbed("AED"))
+        Mockito.`when`(repository.findById(invoiceId)).thenReturn(Optional.of(local))
+        Mockito.`when`(client.getInvoice(freighaiId, token)).thenReturn(before)
+        Mockito.`when`(client.updateInvoice(eqv(freighaiId), anyObj(), eqv(token))).thenReturn(InvoiceUpdateResult.Success(after))
+        Mockito.`when`(client.replaceJobAllocationsV1(eqv(freighaiId), anyObj(), anyObj(), eqv(token), anyObj())).thenReturn(
+            InvoiceAllocationMutationResult.Success(ReplaceFreighAiJobAllocationsResponse(freighaiId, 1, BigDecimal("126"), BigDecimal.ZERO))
+        )
+        Mockito.`when`(repository.save(anyObj<WmsBillingInvoice>())).thenAnswer { it.arguments[0] }
+        Mockito.`when`(jobClient.alignSellingPlan(eqv("WJ-1"), anyObj(), anyObj(), eqv(token)))
+            .thenReturn(WarehouseJobMutationResult.Rejected("Cancelled jobs keep their planned figures"))
+
+        val result = service.applyEdit(
+            invoiceId,
+            EditInvoiceLinesRequest(
+                listOf(editLine(1, qty = "12").copy(lineId = sellingLineId, warehouseAccountingCategory = "WAREHOUSE_STORAGE")),
+                "corrected quantity",
+                currentVersion(before)
+            ),
+            user,
+            token
+        )
+
+        assertThat(result.grandTotal).isEqualTo(after.grandTotal)
+        assertThat(result.warning).contains("planned figures were not updated").contains("Cancelled jobs keep their planned figures")
+        Mockito.verify(repository).save(anyObj<WmsBillingInvoice>())
     }
 
     @Test
